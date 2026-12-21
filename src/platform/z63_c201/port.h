@@ -167,6 +167,8 @@ typedef struct FxZ63PortState {
     FxZ63NrawHook nraw_hook;
     /* Appended after the N-RAW slot: WLM-published ProRes hook policy. */
     FxZ63ProResHook prores_hook;
+    /* Appended after the ProRes slot: WLM-published record-session policy. */
+    FxZ63RecordHook record_hook;
 } FxZ63PortState;
 
 FxZ63PortState *fx_z63_port_state(void);
