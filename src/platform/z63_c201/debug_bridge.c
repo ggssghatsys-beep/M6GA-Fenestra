@@ -550,6 +550,11 @@ static uint32_t probe_gate_set(void *context, uint32_t feature_id, uint32_t enab
                                uint32_t persist, FxZ63DebugGateRecord *out) {
     FxZ63PortState *state = context;
     if (!state || !out) return FX_Z63_DEBUG_ARGUMENT;
+    const uint32_t hot = fx_z63_hot_busy(state);
+    if (hot == FX_Z63_HOT_ERR_NOT_READY)
+        return FX_Z63_DEBUG_NOT_READY;
+    if (hot != FX_Z63_HOT_OK)
+        return FX_Z63_DEBUG_BUSY;
     if (feature_id == FX_Z63_DEBUG_GATE_MASTER) {
         if (!atomic_load_explicit(&state->fenestra_booted, memory_order_acquire))
             return FX_Z63_DEBUG_NOT_READY;
@@ -1361,6 +1366,24 @@ static uint32_t diag_build(const FxZ63PortState *state, char *buf, uint32_t cap)
         pos = diag_append_u32(buf, cap, pos, hres);
         pos = diag_append_str(buf, cap, pos, "/");
         pos = diag_append_u32(buf, cap, pos, FX_Z63_PLUGIN_HEAP_BUDGET);
+        /* Hot plugin lifecycle this boot: loads, stops, released workers,
+         * failed transitions and the last FX_Z63_HOT_* result. */
+        FxZ63HotSnapshot hot;
+        fx_z63_hot_snapshot(state, &hot);
+        pos = diag_append_str(buf, cap, pos, "\nhot=");
+        pos = diag_append_u32(buf, cap, pos, hot.loads);
+        pos = diag_append_str(buf, cap, pos, ":");
+        pos = diag_append_u32(buf, cap, pos, hot.stops);
+        pos = diag_append_str(buf, cap, pos, ":");
+        pos = diag_append_u32(buf, cap, pos, hot.reclaims);
+        pos = diag_append_str(buf, cap, pos, ":");
+        pos = diag_append_u32(buf, cap, pos, hot.failed);
+        pos = diag_append_str(buf, cap, pos, ":");
+        pos = diag_append_u32(buf, cap, pos, hot.last_rc);
+        /* Faulted workers kept until reboot: hooks/image may still be owned.
+         * Any non-zero value means a hot transition did not release cleanly. */
+        pos = diag_append_str(buf, cap, pos, "\nhot_reboot=");
+        pos = diag_append_u32(buf, cap, pos, hot.needs_reboot);
         pos = diag_append_str(buf, cap, pos, "\nfont_armed=");
         pos = diag_append_u32(buf, cap, pos, state->fenestra_adapter.font_armed ? 1u : 0u);
         pos = diag_append_str(buf, cap, pos, ":");

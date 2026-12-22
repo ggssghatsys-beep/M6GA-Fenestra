@@ -81,7 +81,8 @@ typedef struct {
 } FxZ63AssetFile;
 
 /* Startup stage of one plugin as recorded in state->plugin_results. */
-enum { FX_Z63_PLUGIN_CREATE_FAILED = 1u, FX_Z63_PLUGIN_ISOLATED, FX_Z63_PLUGIN_ENTERED };
+enum { FX_Z63_PLUGIN_CREATE_FAILED = 1u, FX_Z63_PLUGIN_ISOLATED, FX_Z63_PLUGIN_ENTERED,
+       FX_Z63_PLUGIN_DEFERRED };
 /* Which step of fx_z63_worker_start failed, for stage CREATE_FAILED. */
 typedef struct {
     char name[FX_MODULE_ID_BYTES];
@@ -247,6 +248,9 @@ typedef struct FxZ63PortState {
     volatile uint32_t bootrec_rc[5];
     /* Appended last: WLM-published record-session policy. */
     FxZ63RecordHook record_hook;
+    /* Appended last: hot plugin lifecycle counters and last result, read by
+     * DIAG.TXT. Written by the settings worker only. */
+    uint32_t hot_loads, hot_stops, hot_reclaims, hot_failed, hot_last_rc;
 } FxZ63PortState;
 
 /* menu_install_reason codes (0 = installed OK). */
@@ -320,6 +324,30 @@ typedef struct {
 void fx_z63_startup_diag(FxZ63StartupDiag *out);
 void fx_z63_startup_activate(FxZ63PortState *);
 void fx_z63_startup_stop(FxZ63PortState *);
+/* Hot plugin lifecycle (see docs/z63-c201-hot-load.md). Any task may call
+ * fx_z63_hot_request; it only latches a request after the busy gates and
+ * never touches the card or waits. The settings worker performs the work in
+ * fx_z63_hot_tick. Results are FX_Z63_HOT_*. */
+enum { FX_Z63_HOT_OP_LOAD = 1u, FX_Z63_HOT_OP_RELOAD, FX_Z63_HOT_OP_RELOAD_ALL };
+/* Read-only hot lifecycle view; all fields are plain 32-bit words. */
+typedef struct {
+    uint32_t loads, stops, reclaims, failed, last_rc;
+    uint32_t heap_reserved, workers, stopping, parked, flight, needs_reboot;
+} FxZ63HotSnapshot;
+uint32_t fx_z63_hot_request(FxZ63PortState *, uint32_t op, uint32_t feature_id);
+/* Latches a feature load from the gate arm path. The settings worker serves
+ * it after the busy gates open; enabling during recording never loads. */
+void fx_z63_hot_latch_load(FxZ63PortState *, uint32_t feature_id);
+void fx_z63_hot_snapshot(const FxZ63PortState *, FxZ63HotSnapshot *);
+/* Stops the worker serving a feature; returns 1 when a stop was requested. */
+int fx_z63_hot_stop_feature(FxZ63PortState *, uint32_t feature_id);
+/* Returns FX_Z63_HOT_ERR_BUSY when a load or unload must not start now. */
+uint32_t fx_z63_hot_busy(const FxZ63PortState *);
+void fx_z63_hot_tick(FxZ63PortState *);
+/* Diagnostic used while no transition is active: transiently allocates and
+ * frees one block, returning the largest size up to limit the stock heap can
+ * serve right now. Never called on the menu path; QEMU proof harness only. */
+uint32_t fx_z63_hot_probe_max_free(uint32_t limit);
 int fx_z63_assets_font_boot(FxZ63PortState *);
 int fx_z63_assets_font_restore(FxZ63PortState *);
 z63_assets_backend_t *fx_z63_assets_backend(FxZ63PortState *);

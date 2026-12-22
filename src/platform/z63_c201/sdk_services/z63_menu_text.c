@@ -621,9 +621,18 @@ void fx_z63_menu_text(int32_t language, int32_t id, const uint16_t **text, uint3
                   id == (int32_t)CAT_ROW_TEXT_EXTRA ||
                   id == (int32_t)THERMAL_SWITCH_TEXT ||
                   id == (int32_t)R3D_FILE_TEXT ||
+                  (id >= (int32_t)HOT_RELOAD_TEXT && id <= (int32_t)HOT_RELOAD_HELP_TEXT) ||
                   (id >= (int32_t)FEATURE_HELP_TEXT_BASE && id < (int32_t)MAIN_HELP_TEXT_END))) {
         uint32_t li = language == 9 ? 1u : 0u;
-        if (id == (int32_t)R3D_FILE_TEXT) {
+        if (id == (int32_t)HOT_RELOAD_TEXT) {
+            /* Simplified in both languages: 載 and 掛 have no glyph in the
+             * shipped ZH_CN.HIF, and lint must not grow its missing set. */
+            (void)li;
+            *text = u"重新加载插件";
+        } else if (id == (int32_t)HOT_RELOAD_HELP_TEXT) {
+            (void)li;
+            *text = u"从卡上重新读取并加载全部插件";
+        } else if (id == (int32_t)R3D_FILE_TEXT) {
             *text = u"R3D NE";
         } else if (id == (int32_t)THERMAL_SWITCH_TEXT) {
             uint32_t policy = FX_Z63_THERMAL_POLICY_STOCK;

@@ -631,6 +631,16 @@ static uint32_t restore_factory(void *context) {
     return 1u;
 }
 
+/* Latches a reload of every running plugin from the card; the settings
+ * worker reads the packages. Refused (and reported) while recording, while
+ * the debug bridge writes the card, or before APP_READY. */
+static uint32_t hot_reload_all(void *context) {
+    (void)context;
+    FxZ63Menu *state = menu_state();
+    if (!state || !state->owner) return 0u;
+    return fx_z63_hot_request(state->owner, FX_Z63_HOT_OP_RELOAD_ALL, 0u) == FX_Z63_HOT_OK ? 1u : 0u;
+}
+
 static uint32_t cycle_thermal_policy(void *context) {
     (void)context;
     FxZ63Menu *state = menu_state();
@@ -1551,12 +1561,14 @@ void fx_z63_menu_install(FxZ63PortState *owner) {
         {CAT_FOCUS_TEXT, 0x7ff5u, 1u, 0u, (uintptr_t)handled, FOCUS_CATEGORY_PAGE},
         {CAT_SYSTEM_TEXT, 0x7ff6u, 1u, 0u, (uintptr_t)handled, SYSTEM_CATEGORY_PAGE},
         {RESTORE_FACTORY_TEXT, 0x7ff7u, 0u, 0u, (uintptr_t)restore_factory, FENESTRA_PAGE},
+        {HOT_RELOAD_TEXT, 0x7ffau, 0u, 0u, (uintptr_t)hot_reload_all, FENESTRA_PAGE},
     };
-    static const uint16_t main_help[8u] = {
+    static const uint16_t main_help[9u] = {
         MAIN_HELP_TEXT_BASE, MAIN_HELP_TEXT_BASE + 7u,
         MAIN_HELP_TEXT_BASE + 1u, MAIN_HELP_TEXT_BASE + 3u,
         MAIN_HELP_TEXT_BASE + 4u, MAIN_HELP_TEXT_BASE + 5u,
         MAIN_HELP_TEXT_BASE + 6u, MAIN_HELP_TEXT_BASE + 9u,
+        HOT_RELOAD_HELP_TEXT,
     };
     if (fx_native_menu_build(&state->menu, &main_profile, FENESTRA_PAGE, FENESTRA_TEXT,
                              main_entries, (uint32_t)(sizeof(main_entries) / sizeof(*main_entries)), callbacks) != FX_OK ||
@@ -1566,7 +1578,7 @@ void fx_z63_menu_install(FxZ63PortState *owner) {
         menu_note_reason(owner, FX_Z63_MENU_ERR_MAIN_BUILD);
         return;
     }
-    for (uint32_t i = 0u; i < 8u; ++i)
+    for (uint32_t i = 0u; i < sizeof(main_help) / sizeof(main_help[0]); ++i)
         state->menu.rows[i].word[1] = main_help[i];
     if (!build_category_menu(state, &state->photo_menu, PHOTO_CATEGORY_PAGE,
                              CAT_PHOTO_TITLE_TEXT, Z63_CATEGORY_PHOTO, callbacks) ||

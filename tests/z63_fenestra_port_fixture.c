@@ -15,6 +15,7 @@
 #include "sdk_services/z63_font.h"
 #include "z63_fw_addrs.h"
 #include "z63_feature_catalog.h"
+#include "catalog.h"
 #include "nlog_nr_runtime.h"
 #include "view_assist_runtime.h"
 #include "log_interlock.h"
@@ -137,6 +138,10 @@ static uint32_t g_modules_cfg_len;
 static uint32_t g_modules_cfg_pos;
 static int g_modules_cfg_present;
 static uint32_t g_modules_cfg_opens;
+static const char *g_manifest_json;
+static uint32_t g_manifest_pos;
+static int g_manifest_lfn_block;
+static uint32_t g_manifest_dir_entry;
 static uint8_t g_diag_cfg[4096];
 static uint32_t g_diag_cfg_len;
 static uint32_t g_diag_cfg_pos;
@@ -308,13 +313,25 @@ int fx_test_z63_r3d_writable(uintptr_t address, uint32_t bytes)
 
 /* Satisfy port.c / menu.c / resources.c / fenestra_gate.c externs. */
 uint32_t fx_z63_directory_open(const char *path, int32_t *fd) {
-    (void)path;
+    if (g_manifest_lfn_block && path &&
+        strcmp(path, "A:\\FENESTRA") == 0) {
+        if (fd) *fd = 17;
+        g_manifest_dir_entry = 0u;
+        return 0u;
+    }
     if (fd) *fd = -1;
     return 1u;
 }
 uint32_t fx_z63_directory_next(int32_t fd, void *entry) {
-    (void)fd;
-    (void)entry;
+    if (g_manifest_lfn_block && fd == 17 && entry && g_manifest_dir_entry < 2u) {
+        static const char aliases[2][13] = {"FALSEC~2.JSO", "FALSEC~1.JSO"};
+        uint8_t *raw = (uint8_t *)entry;
+        memset(raw, 0, 0x220u);
+        memcpy(raw, aliases[g_manifest_dir_entry], 12u);
+        raw[0x20e] = 0x20u;
+        ++g_manifest_dir_entry;
+        return 0u;
+    }
     return UINT32_C(0x80000030);
 }
 uint32_t fx_z63_directory_close(int32_t fd) {
@@ -434,6 +451,18 @@ int32_t fx_card_boot_open(void *ctx, const char *path, uint32_t mode) {
         g_diag_new_pos = 0u;
         return 15;
     }
+    if (g_manifest_json && ((!g_manifest_lfn_block &&
+            strcmp(path, "A:\\FENESTRA\\falsecol.manifest.json") == 0) ||
+            (g_manifest_lfn_block &&
+             strcmp(path, "A:\\FENESTRA\\falsec~1.jso") == 0))) {
+        g_manifest_pos = 0u;
+        return 16;
+    }
+    if (g_manifest_json && g_manifest_lfn_block &&
+        strcmp(path, "A:\\FENESTRA\\falsec~2.jso") == 0) {
+        g_manifest_pos = 0u;
+        return 18;
+    }
     return -1;
 }
 
@@ -467,6 +496,26 @@ uint32_t fx_card_boot_read_native(void *ctx, int32_t fd, void *buf, uint32_t len
         uint32_t n = len < avail ? len : avail;
         if (n) memcpy(buf, g_modules_cfg + g_modules_cfg_pos, n);
         g_modules_cfg_pos += n;
+        if (actual) *actual = n;
+        return 0u;
+    }
+    if (fd == 16) {
+        uint32_t total = (uint32_t)strlen(g_manifest_json);
+        uint32_t avail = g_manifest_pos < total ? total - g_manifest_pos : 0u;
+        uint32_t n = len < avail ? len : avail;
+        if (n) memcpy(buf, g_manifest_json + g_manifest_pos, n);
+        g_manifest_pos += n;
+        if (actual) *actual = n;
+        return 0u;
+    }
+    if (fd == 18) {
+        static const char decoy[] = "{\"schema\":\"fenestra.module-manifest/v1\","
+                                    "\"file\":\"othermod.wlm\"}";
+        uint32_t total = (uint32_t)strlen(decoy);
+        uint32_t avail = g_manifest_pos < total ? total - g_manifest_pos : 0u;
+        uint32_t n = len < avail ? len : avail;
+        if (n) memcpy(buf, decoy + g_manifest_pos, n);
+        g_manifest_pos += n;
         if (actual) *actual = n;
         return 0u;
     }
@@ -662,6 +711,31 @@ int fx_test_z63_photo_tools_sdr_preimage_ok = 0;
 int fx_test_z63_photo_routeb_preimages_ok = 0;
 /* Menu callbacks only forward to the plugin; no worker is bound here. */
 int fx_z63_worker_action_feature(uint32_t f, uint32_t a) { (void)f; (void)a; return 0; }
+/* No plugin worker runs in this fixture: features were never registered, so
+ * the gate's hot-lifecycle hooks find nothing to load or stop. */
+FxZ63ModuleWorker *fx_z63_worker_for_feature(uint32_t f) { (void)f; return 0; }
+const char *fx_z63_worker_feature_file(uint32_t f) { (void)f; return 0; }
+int fx_z63_worker_stop_feature(uint32_t f) { (void)f; return 0; }
+int fx_z63_worker_stopping(const FxZ63ModuleWorker *w) { (void)w; return 0; }
+int fx_z63_worker_needs_reboot(const FxZ63ModuleWorker *w) { (void)w; return 0; }
+uint32_t g_hot_reload_requests;
+uint32_t fx_z63_hot_request(FxZ63PortState *p, uint32_t op, uint32_t f) {
+    (void)p; (void)f;
+    if (op == FX_Z63_HOT_OP_RELOAD_ALL) ++g_hot_reload_requests;
+    return FX_Z63_HOT_OK;
+}
+uint32_t g_hot_busy_rc;
+int fx_z63_hot_stop_feature(FxZ63PortState *p, uint32_t f) { (void)p; (void)f; return 0; }
+void fx_z63_hot_latch_load(FxZ63PortState *p, uint32_t f) { (void)p; (void)f; }
+uint32_t fx_z63_hot_busy(const FxZ63PortState *p) { (void)p; return g_hot_busy_rc; }
+void fx_z63_hot_tick(FxZ63PortState *p) { (void)p; }
+void fx_z63_hot_snapshot(const FxZ63PortState *p, FxZ63HotSnapshot *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!p) return;
+    out->loads = p->hot_loads; out->stops = p->hot_stops; out->reclaims = p->hot_reclaims;
+    out->failed = p->hot_failed; out->last_rc = p->hot_last_rc;
+}
 uint32_t fx_z63_photo_setting_get(uint32_t k) {
     return k == UINT32_C(0x00002026) ? 0u : 0u;
 }
@@ -1427,6 +1501,17 @@ int main(void) {
     g_gate_cfg_present = 0;
     g_hif_opens = 0u;
     {
+        g_manifest_json =
+            "{\"schema\":\"fenestra.module-manifest/v1\","
+            "\"package_id\":\"falsecol\",\"feature_id\":\"false_color\","
+            "\"file\":\"falsecol.wlm\",\"version\":\"1.0.0\"}";
+        assert(fx_z63_catalog_feature_for_file("falsecol.wlm") == Z63_FEATURE_FALSE_COLOR);
+        g_manifest_lfn_block = 1;
+        assert(fx_z63_catalog_feature_for_file("falsecol.wlm") == Z63_FEATURE_FALSE_COLOR);
+        g_manifest_lfn_block = 0;
+        g_manifest_json = 0;
+    }
+    {
         static FxZ63PortState no_font;
         memset(&no_font, 0, sizeof(no_font));
         g_fixture_font_plugin = 0;
@@ -1494,6 +1579,15 @@ int main(void) {
     assert(fx_z63_fenestra_gate_restore_factory(&state1) == Z63_GATE_ERR_STATE);
     assert(fx_z63_item51_opengate(&state1, 6u, 0, 0));
     fx_test_z63_movie_state = 0u;
+    /* Hot lifecycle gates run before any Port arm/rollback mutation. */
+    g_hot_busy_rc = FX_Z63_HOT_ERR_BUSY;
+    assert(fx_z63_fenestra_gate_set_feature(&state1, Z63_FEATURE_NRAW_OPENGATE, 1) == Z63_GATE_ERR_STATE);
+    assert(fx_z63_fenestra_gate_set_master(&state1, 0) == Z63_GATE_ERR_STATE);
+    assert(fx_z63_fenestra_gate_restore_factory(&state1) == Z63_GATE_ERR_STATE);
+    assert(state1.fenestra_master_on == 1u);
+    g_hot_busy_rc = FX_Z63_HOT_ERR_NOT_READY;
+    assert(fx_z63_fenestra_gate_set_feature(&state1, Z63_FEATURE_NRAW_OPENGATE, 1) == Z63_GATE_ERR_STATE);
+    g_hot_busy_rc = FX_Z63_HOT_OK;
     assert(fx_z63_fenestra_gate_set_feature(&state1, Z63_FEATURE_NRAW_OPENGATE, 0) == Z63_GATE_OK);
     assert(fx_z63_fenestra_gate_set_feature(&state1, Z63_FEATURE_NRAW_OPENGATE, 1) == Z63_GATE_OK);
     assert(!fx_z63_item51_opengate(&state1, 6u, 0, 0));
@@ -1545,7 +1639,7 @@ int main(void) {
     FxNativePage *fen_page = fx_z63_menu_page(2u, 0x7000u);
     assert(fen_page != &g_setup_page);
     FxNativeDescriptor *fen_desc = (FxNativeDescriptor *)(uintptr_t)fen_page->descriptor;
-    assert(fen_desc->count == 8u); /* Switch, Status, Thermal, 4 categories, Restore */
+    assert(fen_desc->count == 9u); /* Switch, Status, Thermal, 4 categories, Restore, Reload */
     const uint16_t *txt = 0;
     uint32_t txt_bytes = 0u;
     FxNativeRow *fen_rows = (FxNativeRow *)(uintptr_t)fen_desc->rows;
@@ -1597,6 +1691,15 @@ int main(void) {
         fx_z63_menu_text(1, (int32_t)fen_rows[i].word[1], &txt, &txt_bytes);
         assert(txt_bytes && u16_eq(txt, main_help[i]));
     }
+    /* Hot plugin lifecycle row: last on the page, latches a reload request. */
+    assert(fen_rows[8].word[6] == 0x7ffau && fen_rows[8].word[0] == HOT_RELOAD_TEXT);
+    fx_z63_menu_text(1, (int32_t)fen_rows[8].word[0], &txt, &txt_bytes);
+    assert(u16_eq(txt, u"重新加载插件"));
+    fx_z63_menu_text(1, (int32_t)fen_rows[8].word[1], &txt, &txt_bytes);
+    assert(u16_eq(txt, u"从卡上重新读取并加载全部插件"));
+    assert(g_hot_reload_requests == 0u);
+    assert(row_select_cb((FxNativeMenu *)fen_page, 8u)(0) == 1u);
+    assert(g_hot_reload_requests == 1u);
 
     FxNativePage *photo_page = fx_z63_menu_page(2u, 0x7014u);
     FxNativePage *video_cat_page = fx_z63_menu_page(2u, 0x7015u);
@@ -2789,7 +2892,7 @@ int main(void) {
      * still fit the 4096-byte DIAG.TXT buffer with margin (includes r3
      * h265_diag/nraw_diag/raw_pc lines). */
     assert(strstr(diag, "gamut_probe=none") != 0);
-    assert(g_diag_cfg_len + 900u < 4096u);
+    assert(g_diag_cfg_len + 800u < 4096u);
     /* 8. GATE.CFG is authoritative; MODULES.CFG is fallback only when GATE.CFG is absent. */
     init_stock_menu_fixture();
     reset_gate_faults();

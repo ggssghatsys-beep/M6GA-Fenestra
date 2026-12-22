@@ -2,6 +2,10 @@
 #include "z63_menu_ids.h"
 #include "fenestra_memory.h"
 
+/* v1 ext rows are stored in Port state without an owner field; remember
+ * which platform owner registered each row so a hot stop releases them. */
+static _Atomic(uintptr_t) v1_owner[Z63_GATE_MAX_FEATURES];
+
 static int ext_slot_index(const FxZ63PortState *port, const void *handle)
 {
     if (!port || !handle)
@@ -29,6 +33,7 @@ int fx_z63_menu_ext_register(void *ctx, const z63_extension_desc_t *desc,
             port->ext_rows[i].dense_text_id = EXT_TEXT_BASE + i;
             atomic_store_explicit(&port->menu_ext_generation[i], 0u,
                                   memory_order_release);
+            atomic_store_explicit(&v1_owner[i], 0u, memory_order_release);
             *out_handle = &port->ext_rows[i];
             return Z63_GATE_OK;
         }
@@ -56,8 +61,34 @@ int fx_z63_menu_ext_unregister(void *ctx, void *handle)
     memset(&port->ext_rows[idx], 0, sizeof(port->ext_rows[idx]));
     atomic_store_explicit(&port->menu_ext_generation[idx], 0u,
                           memory_order_release);
+    atomic_store_explicit(&v1_owner[idx], 0u, memory_order_release);
     fx_z63_menu_sync_setup(port);
     return Z63_GATE_OK;
+}
+
+void fx_z63_menu_ext_owner_set(FxZ63PortState *port, uint32_t slot,
+                               const void *owner)
+{
+    if (!port || slot >= Z63_GATE_MAX_FEATURES) return;
+    atomic_store_explicit(&v1_owner[slot], (uintptr_t)owner,
+                          memory_order_release);
+}
+
+void fx_z63_menu_ext_release_owner(FxZ63PortState *port, const void *owner)
+{
+    if (!port || !owner) return;
+    int changed = 0;
+    for (uint32_t i = 0u; i < Z63_GATE_MAX_FEATURES; ++i) {
+        if (!port->ext_rows[i].in_use ||
+            atomic_load_explicit(&v1_owner[i], memory_order_acquire) != (uintptr_t)owner)
+            continue;
+        memset(&port->ext_rows[i], 0, sizeof(port->ext_rows[i]));
+        atomic_store_explicit(&port->menu_ext_generation[i], 0u,
+                              memory_order_release);
+        atomic_store_explicit(&v1_owner[i], 0u, memory_order_release);
+        changed = 1;
+    }
+    if (changed) fx_z63_menu_sync_setup(port);
 }
 
 int fx_z63_menu_ext_event(void *ctx, void *handle, uint32_t event,

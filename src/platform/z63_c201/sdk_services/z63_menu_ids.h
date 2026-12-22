@@ -135,6 +135,11 @@ _Static_assert(LUT_NEXT_TEXT + 1u <= TEXT_BANK_END,
 #include "../video_native_menu.h"
 
 enum { R3D_FILE_TEXT = 3669u };
+/* Hot plugin lifecycle row on the Fenestra page. Fixed ids in the free span
+ * after the LUT paging texts; adding a row must not shift the compact enums. */
+enum { HOT_RELOAD_TEXT = 3550u, HOT_RELOAD_HELP_TEXT = 3551u };
+_Static_assert(HOT_RELOAD_TEXT > LUT_NEXT_TEXT && HOT_RELOAD_HELP_TEXT < R3D_FILE_TEXT,
+               "hot reload texts sit in the free tail of the menu bank");
 _Static_assert(R3D_FILE_TEXT > LUT_NEXT_TEXT && R3D_FILE_TEXT < TEXT_BANK_END,
                "R3D file text ID must use the free tail of the menu text bank");
 

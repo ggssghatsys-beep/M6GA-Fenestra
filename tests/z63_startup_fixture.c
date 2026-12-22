@@ -51,6 +51,7 @@ int fx_z63_fenestra_gate_set_feature(FxZ63PortState *state, uint32_t id_code, in
 int fx_z63_fenestra_gate_r3d_retry(FxZ63PortState *state) {
     (void)state; return 0;
 }
+void fx_z63_font_boot_if_attached(FxZ63PortState *state) { (void)state; }
 void fx_z63_ai_init(FxZ63AiModels *state) { (void)state; }
 void fx_z63_photo_tools_init(FxZ63PhotoTools *photo) { (void)photo; }
 void fx_z63_pixel_shift_service_init(FxZ63PixelShiftService *service) { (void)service; }
@@ -97,6 +98,8 @@ static FxZ63ModuleWorker mocks[MOCK_LIMIT];
 static FxDiscoveredModule entries[MOCK_LIMIT];
 static uint32_t catalog_count, create_fail_mask, stall_mask, fault_mask, clock_ms, entry_waits;
 static uint32_t start_order[MOCK_LIMIT], start_order_n;
+static uint32_t mapped_feature, mapped_index, remembered_feature;
+static int force_gate_booted;
 static int workers_stopped(void);
 static void event(uint32_t id);
 
@@ -146,6 +149,7 @@ uintptr_t fx_card_port_state_get(void) { return (uintptr_t)port; }
 uintptr_t fx_card_port_state_publish(uintptr_t candidate) {
     if (!port) port = (FxZ63PortState *)candidate;
     atomic_store(&port->fenestra_master_on, 1u);
+    if (force_gate_booted) atomic_store(&port->fenestra_booted, 1u);
     return (uintptr_t)port;
 }
 void fx_z63_menu_reserve(FxZ63PortState *p) { (void)p; }
@@ -181,6 +185,26 @@ void fx_modules_destroy(FxModuleInventory *inventory) { inventory->count=0u; }
 void fx_z63_worker_stack_water(const FxZ63ModuleWorker *w,uint32_t *native_used,uint32_t *user_used) {
     if(native_used)*native_used=w?1u:0u;
     if(user_used)*user_used=w?2u:0u;
+}
+int fx_z63_item51_record_busy(void) { return 0; }
+FxZ63ModuleWorker *fx_z63_worker_for_feature(uint32_t feature_id) { (void)feature_id; return 0; }
+const char *fx_z63_worker_feature_file(uint32_t feature_id) { (void)feature_id; return 0; }
+uint32_t fx_z63_catalog_feature_for_file(const char *file) {
+    if (!mapped_feature || mapped_index >= catalog_count) return 0u;
+    return file && !strcmp(file, entries[mapped_index].file) ? mapped_feature : 0u;
+}
+int fx_z63_worker_remember_feature_file(uint32_t feature_id, const char *file) {
+    if (feature_id == mapped_feature) remembered_feature = feature_id;
+    (void)file; return feature_id && feature_id < 64u;
+}
+int fx_z63_worker_stop_feature(uint32_t feature_id) { (void)feature_id; return 0; }
+int fx_z63_worker_stopping(const FxZ63ModuleWorker *w) { return w && w->stop; }
+int fx_z63_worker_needs_reboot(const FxZ63ModuleWorker *w) { (void)w; return 0; }
+int fx_z63_worker_reclaim(FxZ63ModuleWorker **out) { (void)out; return 0; }
+int fx_z63_worker_parked(const FxZ63ModuleWorker *w) { return w && w->stop; }
+uint32_t fx_z63_worker_heap_reserved(void) { return 0u; }
+FxResult fx_z63_catalog_verify(const char *file, uint32_t *bytes, uint8_t *digest) {
+    (void)file; (void)bytes; (void)digest; return FX_EMPTY;
 }
 FxResult fx_z63_worker_start(const FxDiscoveredModule *entry,uint32_t owner,uint32_t generation,FxZ63ModuleWorker **out,
                              FxZ63PluginFail *fail) {
@@ -341,9 +365,11 @@ uint32_t fx_z63_journal_native_remove(const char *path) {
 
 /* Every started mock parked; a faulted one is isolated and may stay FAULT. */
 static int workers_stopped(void) {
-    for (uint32_t i = 0u; i < catalog_count; ++i)
+    for (uint32_t i = 0u; i < catalog_count; ++i) {
+        if (port && port->workers && !port->workers[i]) continue;
         if (!(create_fail_mask & (1u << i)) && mocks[i].phase != FX_Z63_WORKER_STOPPED &&
             mocks[i].phase != FX_Z63_WORKER_FAULT) return 0;
+    }
     return 1;
 }
 
@@ -367,6 +393,8 @@ static void reset(void) {
     memset(sizes, 0, sizeof(sizes));
     memset(mocks,0,sizeof(mocks));
     catalog_count = 1u; create_fail_mask = stall_mask = fault_mask = clock_ms = entry_waits = start_order_n = 0u;
+    mapped_feature = mapped_index = remembered_feature = 0u;
+    force_gate_booted = 0;
     for (uint32_t i = 0u; i < MOCK_LIMIT; ++i) {
         snprintf(entries[i].id,sizeof(entries[i].id),"p%u",(unsigned)i);
         snprintf(entries[i].file,sizeof(entries[i].file),"p%u.wlm",(unsigned)i);
@@ -507,6 +535,13 @@ int main(int argc, char **argv) {
     assert(bootrec_writes==2u && !atomic_load(&port->boot_files_pending));
     fx_z63_startup_maintenance(port);
     assert(bootrec_writes==2u);
+    /* Hot lifecycle idle: no latched request, so the tick neither touches the
+     * worker table nor reads the card. */
+    {
+        uint32_t before = opens;
+        fx_z63_hot_tick(port);
+        assert(opens == before && port->hot_loads == 0u && port->hot_stops == 0u);
+    }
     /* The timing files retry the same way. */
     timing_fail=1;
     atomic_store(&port->boot_files_pending,1u);
@@ -640,6 +675,19 @@ int main(int argc, char **argv) {
     assert(!fx_z63_plugin_result_get(port,3u,&plugin));
     event(FX_BOOT_SHUTDOWN);
     assert(removes==1u && !sizes[0]);
+
+    /* A mapped feature left OFF at boot records DEFERRED without creating a
+     * worker; its package mapping is remembered for a later hot load. */
+    reset();guard=window=catalog=1;catalog_count=2u;mapped_feature=42u;mapped_index=1u;
+    force_gate_booted=1;sizes[2]=FX_STARTUP_RECORD;
+    assert(attach()==FX_OK && confirmed && starts==1u && remembered_feature==42u);
+    assert(atomic_load(&port->worker_count)==1u && port->workers[0]==&mocks[0] && !port->workers[1]);
+    assert(fx_z63_plugin_result_get(port,1u,&plugin) &&
+           plugin.stage==FX_Z63_PLUGIN_DEFERRED && plugin.result==FX_OK && !strcmp(plugin.name,"p1.wlm"));
+    FxZ63StartupDiag diag;
+    fx_z63_startup_diag(&diag);
+    assert(diag.entered_count==1u && diag.failed_count==0u && diag.timed_out==0u);
+    event(FX_BOOT_SHUTDOWN);
 
     /* A plugin that faults is isolated alone and no longer holds the shutdown flag. */
     reset();guard=window=catalog=1;catalog_count=2u;fault_mask=2u;sizes[2]=FX_STARTUP_RECORD;

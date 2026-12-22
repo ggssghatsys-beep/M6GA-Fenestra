@@ -19,28 +19,84 @@ __attribute__((weak)) const uint8_t *fx_z63_session_package_digest(const FxZ63Mo
 /* Present only in the ProRes-enabled Port build. */
 extern void fx_z63_prores_service(FxZ63PortState *) __attribute__((weak));
 
+enum { MENU_BINDINGS=32u };
+
 struct FxZ63ModuleWorker {
     _Atomic uint32_t phase,stop,entered,ui_puts,resume_uncertain,runtime_enabled;
-    _Atomic uint32_t pending_action;
+    _Atomic uint32_t pending_action,parked;
     FxResult result;
-    FxZ63TaskScope task;
     _Atomic uint32_t load_ms;
     FxPlatformOwner platform;
     FxServiceOwner service;
     FxZ63ModuleSession *session;
     FxZ63SessionBuffers buffers;
     FxDiscoveredModule entry;
+    void *scope;
+    uint32_t scope_bytes;
+    struct FxZ63Slot *slot;
 };
 
 static _Atomic uint32_t heap_reserved;
+
+/* Hot-load carrier tasks. The stock RTOS exposes no verified task delete or
+ * exit, so a worker task is never destroyed: each slot keeps one small
+ * permanent task that waits on its own 8 KiB stack. A load hands the slot a
+ * freshly allocated scope block; the task switches onto that block's 32 KiB
+ * native stack (the EL0 gate requires the SP inside the session block), runs
+ * the plugin, and switches back once finish() returned. Only then is `parked`
+ * published, after which the scope block and worker record are unreferenced
+ * and can be released. Per slot the residue is one RTOS task object plus the
+ * 8 KiB carrier stack, independent of how many plugins it carried. */
+enum { SLOT_COUNT = MENU_BINDINGS, SLOT_STACK_BYTES = 8192u };
+struct FxZ63Slot {
+    _Atomic(uintptr_t) request; /* worker* handed to the carrier; 0 = idle */
+    _Atomic uint32_t busy;      /* 1 from hand-off until the carrier parked it */
+    FxZ63TaskScope task;
+    void *stack;
+};
+static struct FxZ63Slot slots[SLOT_COUNT];
 
 /* Fixed menu-action registry. Owner ids are assigned by fx_z63_worker_start,
  * which records owner -> worker here; z63.menu REGISTER then records which
  * catalog feature that owner owns. Both tables are static, so FxZ63PortState
  * keeps its layout. Lookups only read. */
-enum { MENU_BINDINGS=32u };
 static struct { _Atomic(uintptr_t) worker; uint32_t feature; } menu_bindings[MENU_BINDINGS];
 static struct { _Atomic(uint32_t) owner; _Atomic(uintptr_t) worker; } owner_slots[MENU_BINDINGS];
+
+/* Which package serves a catalog feature. Learned the first time a plugin
+ * registers that feature through z63.menu; it survives the plugin being
+ * stopped and reclaimed, so the feature can be loaded again by file name
+ * without guessing the mapping from ids. */
+enum { FEATURE_FILES=64u };
+static struct { _Atomic uint32_t feature; char file[FX_MODULE_FILE_BYTES]; } feature_files[FEATURE_FILES];
+
+static void feature_file_remember(uint32_t feature,const char *file) {
+    for(uint32_t i=0u;i<FEATURE_FILES;++i) {
+        uint32_t expected=0u;
+        if(atomic_load_explicit(&feature_files[i].feature,memory_order_acquire)==feature)return;
+        if(atomic_compare_exchange_strong_explicit(&feature_files[i].feature,&expected,feature,
+               memory_order_acq_rel,memory_order_acquire)) {
+            for(uint32_t k=0u;k<FX_MODULE_FILE_BYTES-1u && file[k];++k)feature_files[i].file[k]=file[k];
+            return;
+        }
+    }
+}
+
+static const char *feature_file_lookup(uint32_t feature) {
+    for(uint32_t i=0u;i<FEATURE_FILES;++i)
+        if(atomic_load_explicit(&feature_files[i].feature,memory_order_acquire)==feature)
+            return feature_files[i].file;
+    return 0;
+}
+
+/* Records the feature->file mapping discovered from the package manifest,
+ * before the plugin has run, so a feature left off at boot can be loaded
+ * when the user enables it later. */
+int fx_z63_worker_remember_feature_file(uint32_t feature,const char *file) {
+    if(!feature || feature>63u || !file || !file[0])return 0;
+    feature_file_remember(feature,file);
+    return feature_file_lookup(feature)!=0;
+}
 
 static void owner_register(FxZ63ModuleWorker *w) {
     for(uint32_t i=0u;i<MENU_BINDINGS;++i) {
@@ -49,6 +105,25 @@ static void owner_register(FxZ63ModuleWorker *w) {
                memory_order_acq_rel,memory_order_acquire)) {
             atomic_store_explicit(&owner_slots[i].worker,(uintptr_t)w,memory_order_release);
             return;
+        }
+    }
+}
+
+/* Drops every registration that still points at this worker. The worker task
+ * has parked, so no reader can be inside a callback of it any more. */
+static void owner_unregister(FxZ63ModuleWorker *w) {
+    for(uint32_t i=0u;i<MENU_BINDINGS;++i) {
+        FxZ63ModuleWorker *slot=(FxZ63ModuleWorker *)(uintptr_t)
+            atomic_load_explicit(&owner_slots[i].worker,memory_order_acquire);
+        if(slot==w) {
+            atomic_store_explicit(&owner_slots[i].worker,0u,memory_order_release);
+            atomic_store_explicit(&owner_slots[i].owner,0u,memory_order_release);
+        }
+        slot=(FxZ63ModuleWorker *)(uintptr_t)
+            atomic_load_explicit(&menu_bindings[i].worker,memory_order_acquire);
+        if(slot==w) {
+            menu_bindings[i].feature=0u;
+            atomic_store_explicit(&menu_bindings[i].worker,0u,memory_order_release);
         }
     }
 }
@@ -72,6 +147,7 @@ int fx_z63_worker_bind_menu(uint32_t owner, uint32_t feature_id) {
         if(!slot) {
             menu_bindings[i].feature=feature_id;
             atomic_store_explicit(&menu_bindings[i].worker,(uintptr_t)w,memory_order_release);
+            feature_file_remember(feature_id,w->entry.file);
             return 1;
         }
     }
@@ -92,6 +168,43 @@ int fx_z63_worker_action_feature(uint32_t feature_id, uint32_t action) {
         delivered=1;
     }
     return delivered;
+}
+
+FxZ63ModuleWorker *fx_z63_worker_for_feature(uint32_t feature_id) {
+    for(uint32_t i=0u;i<MENU_BINDINGS;++i) {
+        FxZ63ModuleWorker *w=(FxZ63ModuleWorker *)(uintptr_t)
+            atomic_load_explicit(&menu_bindings[i].worker,memory_order_acquire);
+        if(w && menu_bindings[i].feature==feature_id)return w;
+    }
+    /* Manifest-mapped packages may not register a v1 menu row (for example
+     * a plugin that only contributes a Port provider). Resolve them by the
+     * mapped file name through the owner table. */
+    const char *file=feature_file_lookup(feature_id);
+    if(!file)return 0;
+    for(uint32_t i=0u;i<MENU_BINDINGS;++i) {
+        FxZ63ModuleWorker *w=(FxZ63ModuleWorker *)(uintptr_t)
+            atomic_load_explicit(&owner_slots[i].worker,memory_order_acquire);
+        if(!w)continue;
+        uint32_t k=0u;
+        while(file[k] && w->entry.file[k]==file[k])++k;
+        if(!file[k] && !w->entry.file[k])return w;
+    }
+    return 0;
+}
+
+const char *fx_z63_worker_feature_file(uint32_t feature_id) {
+    return feature_id?feature_file_lookup(feature_id):0;
+}
+
+int fx_z63_worker_stopping(const FxZ63ModuleWorker *w) {
+    return w && atomic_load_explicit(&w->stop,memory_order_acquire);
+}
+
+int fx_z63_worker_stop_feature(uint32_t feature_id) {
+    FxZ63ModuleWorker *w=fx_z63_worker_for_feature(feature_id);
+    if(!w || fx_z63_worker_stopping(w))return 0;
+    fx_z63_worker_request_stop(w);
+    return 1;
 }
 
 #if defined(__aarch64__)
@@ -145,19 +258,62 @@ static uint32_t idle_wait_ms(const FxZ63ModuleWorker *w,uint64_t active_at,uint6
     return FX_Z63_IDLE_POLL_MS;
 }
 
-static void park_on_target(void) {
-#if defined(__aarch64__) || defined(FX_Z63_TEST_PARK)
-    for(;;) fx_card_boot_wait_ms(0, 100u);
+/* Referenced only from the inline asm of run_on_scope_stack on aarch64. */
+static void run_once(void *context) __attribute__((used));
+
+#if defined(__aarch64__)
+/* x0 = worker, x1 = top of the worker's native stack inside the scope block.
+ * SP and the callee-saved x19 are kept on the carrier's own small stack
+ * across the call; run_once has returned (and finish() has completed) before
+ * they are restored, so nothing on the released block is live when the caller
+ * publishes `parked`. x19 is callee-saved in AAPCS64: slot_main keeps `slot`
+ * there across this call, so it must be restored, not left pointing at SP. */
+__attribute__((naked)) static void run_on_scope_stack(FxZ63ModuleWorker *w,void *top) {
+    __asm__ volatile(
+        "stp x29, x30, [sp, #-32]!\n"
+        "str x19, [sp, #16]\n"
+        "mov x29, sp\n"
+        "mov x19, sp\n"
+        "mov sp, x1\n"
+        "adrp x16, run_once\n"
+        "add x16, x16, :lo12: run_once\n"
+        "blr x16\n"
+        "mov sp, x19\n"
+        "ldr x19, [sp, #16]\n"
+        "ldp x29, x30, [sp], #32\n"
+        "ret");
+}
+#else
+static void run_on_scope_stack(FxZ63ModuleWorker *w,void *top) {
+    (void)top;
+    run_once(w);
+}
 #endif
+
+static void slot_main(void *context) {
+    struct FxZ63Slot *slot=context;
+    for(;;) {
+        FxZ63ModuleWorker *w=(FxZ63ModuleWorker *)(uintptr_t)
+            atomic_exchange_explicit(&slot->request,0u,memory_order_acq_rel);
+        if(!w) {
+            (void)fx_card_boot_wait_ms(0,10u);
+            continue;
+        }
+        run_on_scope_stack(w,(uint8_t *)w->buffers.kernel_stack+w->buffers.stack_bytes);
+        /* Back on the carrier stack: the scope block is no longer in use.
+         * This store is the last access through `w`. */
+        atomic_store_explicit(&w->parked,1u,memory_order_release);
+        atomic_store_explicit(&slot->busy,0u,memory_order_release);
+    }
 }
 
 /* Match the C2.01 catalog and module_stage paths() limit, including NUL. */
 enum { NAME_BYTES=32u };
 _Static_assert(FX_Z63_NAME_OFFSET+NAME_BYTES<=64u && FX_Z63_FALLBACK_NAME_OFFSET+NAME_BYTES<=64u,
                "native plugin paths fit");
-static void run(void *context) {
+static void run_once(void *context) {
     FxZ63ModuleWorker *w=context;
-    if(!running(w)){finish(w,FX_OK); park_on_target(); return;}
+    if(!running(w)){finish(w,FX_OK); return;}
     char native[64]=FX_Z63_PLUGIN_PREFIX,logical[9u+NAME_BYTES]="FENESTRA/";
     extern int fx_z63_catalog_uses_fallback(void) __attribute__((weak));
     int use_fb = fx_z63_catalog_uses_fallback ? fx_z63_catalog_uses_fallback() : 0;
@@ -195,7 +351,7 @@ static void run(void *context) {
     }
     if(r==FX_OK)r=fx_platform_bind_module(&w->platform,w->buffers.module,w->buffers.image,w->buffers.image_bytes);
     if(r==FX_OK)r=fx_service_event(&w->service,FX_EVENT_INIT,0u);
-    if(r!=FX_OK){finish(w,r); park_on_target(); return;}
+    if(r!=FX_OK){finish(w,r); return;}
     atomic_store_explicit(&w->phase,FX_Z63_WORKER_ACTIVE,memory_order_release);
     FxWorkerPace pace={0};
     const uint64_t active_at=fx_card_boot_clock_ms(0);
@@ -248,7 +404,48 @@ static void run(void *context) {
         if(pacing!=FX_WORKER_CONTINUE && (r=fx_card_boot_wait_ms(0,pacing==FX_WORKER_YIELD?1u:idle_wait_ms(w,active_at,now)))!=FX_OK)break;
     }
     finish(w,r);
-    park_on_target();
+}
+
+/* Picks an idle carrier. A slot whose task does not exist yet gets one; the
+ * 8 KiB carrier stack is allocated once and kept for the life of the boot. */
+static FxResult slot_take(struct FxZ63Slot **out,FxZ63PluginFail *fail) {
+    for(uint32_t i=0u;i<SLOT_COUNT;++i) {
+        struct FxZ63Slot *s=&slots[i];
+        uint32_t expected=0u;
+        if(!atomic_compare_exchange_strong_explicit(&s->busy,&expected,1u,memory_order_acq_rel,memory_order_acquire))
+            continue;
+        if(s->task.magic) {
+            *out=s;
+            return FX_OK;
+        }
+        void *allocation=fx_card_boot_allocate(0,SLOT_STACK_BYTES+15u);
+        if(!allocation) {
+            atomic_store_explicit(&s->busy,0u,memory_order_release);
+            fail->kind=FX_Z63_PLUGIN_FAIL_SCOPE_MEMORY;fail->requested=SLOT_STACK_BYTES+15u;
+            return FX_BUDGET;
+        }
+        s->stack=allocation;
+        FxResult r=fx_z63_task_create(&s->task,slot_main,s,
+            (void *)(((uintptr_t)allocation+15u)&~(uintptr_t)15u),SLOT_STACK_BYTES,100u,1u,UINT32_MAX);
+        if(r!=FX_OK) {
+            /* The RTOS may retain the stack after create: keep it, never
+             * reuse a half-created slot. */
+            atomic_store_explicit(&s->busy,1u,memory_order_release);
+            fail->kind=FX_Z63_PLUGIN_FAIL_TASK_CREATE;
+            fail->native=s->task.native_error;
+            return r;
+        }
+        if(fx_z63_task_resume(&s->task)!=FX_OK) {
+            atomic_store_explicit(&s->busy,1u,memory_order_release);
+            fail->kind=FX_Z63_PLUGIN_FAIL_TASK_RESUME;
+            fail->native=s->task.native_error;
+            return FX_IO;
+        }
+        *out=s;
+        return FX_OK;
+    }
+    fail->kind=FX_Z63_PLUGIN_FAIL_OTHER;
+    return FX_BUDGET;
 }
 
 FxResult fx_z63_worker_start(const FxDiscoveredModule *entry,uint32_t owner,uint32_t generation,FxZ63ModuleWorker **out,
@@ -292,6 +489,8 @@ FxResult fx_z63_worker_start(const FxDiscoveredModule *entry,uint32_t owner,uint
         memset(w,0,sizeof(*w));
         memset(scope,0,layout.bytes+4096u);
         w->entry=*entry;
+        w->scope=scope;
+        w->scope_bytes=scope_bytes;
         atomic_store_explicit(&w->runtime_enabled,1u,memory_order_release);
         uint32_t caps=(entry->required|entry->optional)&FX_Z63_SDK_CAPS;
         r=fx_platform_init(&w->platform,fx_z63_sdk_platform(),owner,generation,caps);
@@ -301,34 +500,80 @@ FxResult fx_z63_worker_start(const FxDiscoveredModule *entry,uint32_t owner,uint
             fx_service_init(&w->service,owner,generation,caps,(FxServiceBackend){&w->platform,dispatch,stop});
             owner_register(w);
             if(fx_z63_port_can_start_workers()) {
-                r=fx_z63_task_create(&w->task,run,w,w->buffers.kernel_stack,
-                                     w->buffers.stack_bytes,100u,1u,UINT32_MAX);
+                struct FxZ63Slot *slot=0;
+                r=slot_take(&slot,fail);
                 if(r==FX_OK) {
-                    *out=w;
-                    /* The worker owns both blocks from here; its claim stays
-                     * until reboot along with the memory. */
                     if(!fx_z63_port_can_start_workers()) {
-                        fx_z63_worker_request_stop(w);
-                        atomic_store_explicit(&w->phase,FX_Z63_WORKER_STOPPED,memory_order_release);
-                        return FX_INTERRUPTED;
+                        /* Admission closed after the carrier was taken: the
+                         * worker was never handed over, so nothing runs it
+                         * and the carrier returns to the idle pool. */
+                        atomic_store_explicit(&slot->busy,0u,memory_order_release);
+                        r=FX_INTERRUPTED;
+                    } else {
+                        w->slot=slot;
+                        *out=w;
+                        /* The worker owns both blocks from here until it parks. */
+                        atomic_store_explicit(&slot->request,(uintptr_t)w,memory_order_release);
+                        return FX_OK;
                     }
-                    if(fx_z63_task_resume(&w->task)==FX_OK)return FX_OK;
-                    fail->kind=FX_Z63_PLUGIN_FAIL_TASK_RESUME;fail->native=w->task.native_error;
-                    atomic_store_explicit(&w->resume_uncertain,1u,memory_order_release);
-                    fx_z63_worker_request_stop(w);
-                    return FX_IO;
                 }
-                fail->kind=FX_Z63_PLUGIN_FAIL_TASK_CREATE;fail->native=w->task.native_error;
-                r=FX_IO;
             } else r=FX_INTERRUPTED;
         }
     }
-    if(w)fx_card_boot_release(0,w);
+    if(w) {
+        owner_unregister(w);
+        fx_card_boot_release(0,w);
+    }
     if(scope)fx_card_boot_release(0,scope);
     /* Nothing was created: give the claim back. *out set above keeps its claim. */
     if(!*out)atomic_fetch_sub_explicit(&heap_reserved,scope_bytes+worker_bytes,memory_order_release);
     return r;
 }
+
+int fx_z63_worker_parked(const FxZ63ModuleWorker *w) {
+    return w && atomic_load_explicit(&w->parked,memory_order_acquire);
+}
+
+int fx_z63_worker_needs_reboot(const FxZ63ModuleWorker *w) {
+    return w && fx_z63_worker_phase(w)==FX_Z63_WORKER_FAULT;
+}
+
+const char *fx_z63_worker_id(const FxZ63ModuleWorker *w) {
+    return w?w->entry.id:"";
+}
+
+int fx_z63_worker_reclaim(FxZ63ModuleWorker **out) {
+    if(!out || !*out)return 0;
+    FxZ63ModuleWorker *w=*out;
+    /* A faulted finish() ran the panic stop: hooks, GUI references or IO may
+     * still point into the image. Keep the scope, worker record and claim for
+     * the rest of this boot instead of freeing memory the camera may enter. */
+    if(!fx_z63_worker_parked(w) ||
+       fx_z63_worker_phase(w)!=FX_Z63_WORKER_STOPPED || w->result!=FX_OK)return 0;
+    /* The carrier parked it from its own stack: nothing else holds `w`, the
+     * session, the EL0 stacks or the owner any more. */
+    owner_unregister(w);
+    void *scope=w->scope;
+    const uint32_t claim=w->scope_bytes+(uint32_t)sizeof(*w);
+    *out=0;
+    fx_card_boot_release(0,w);
+    fx_card_boot_release(0,scope);
+    atomic_fetch_sub_explicit(&heap_reserved,claim,memory_order_release);
+    return 1;
+}
+
+#ifdef FX_Z63_TEST_PARK
+/* Host fixtures reuse one process across independent boot scenarios; a
+ * simulated reboot clears the static carrier/owner tables without touching
+ * the production build. */
+void fx_z63_worker_test_reset(void) {
+    memset(slots,0,sizeof(slots));
+    memset(menu_bindings,0,sizeof(menu_bindings));
+    memset(owner_slots,0,sizeof(owner_slots));
+    memset(feature_files,0,sizeof(feature_files));
+    atomic_store_explicit(&heap_reserved,0u,memory_order_release);
+}
+#endif
 
 void fx_z63_worker_request_stop(FxZ63ModuleWorker *w) {
     if(w)atomic_store_explicit(&w->stop,1u,memory_order_release);

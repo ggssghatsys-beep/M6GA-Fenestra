@@ -23,5 +23,10 @@ int z63_svc_menu_dispatch(void *ctx, void *handle, uint32_t event,
 int fx_z63_menu_ext_snapshot(FxZ63PortState *port, uint32_t id_code,
                              uint32_t *event, uint32_t *value,
                              uint32_t *generation);
+/* Records which platform owner registered a v1 catalog row and releases
+ * every v1 row that owner still holds when its service is detached. */
+void fx_z63_menu_ext_owner_set(FxZ63PortState *port, uint32_t slot,
+                               const void *owner);
+void fx_z63_menu_ext_release_owner(FxZ63PortState *port, const void *owner);
 
 #endif

@@ -116,6 +116,9 @@ void fx_z63_startup_maintenance(FxZ63PortState *state) {
     }
     if (state)
         write_boot_files(state);
+    /* Hot plugin lifecycle: releases parked workers, then serves latched
+     * load/reload requests. Card I/O happens here, on this worker only. */
+    if (state) fx_z63_hot_tick(state);
     if (fx_z63_prores_service) fx_z63_prores_service(state);
     if (state) fx_z63_font_boot_if_attached(state);
     if (state) (void)fx_z63_fenestra_gate_r3d_retry(state);

@@ -1,6 +1,7 @@
 #include "port.h"
 #include "catalog.h"
 #include "boot_timing.h"
+#include "fenestra_gate.h"
 #include "../../card_boot_native.h"
 #include "fenestra_memory.h"
 extern int fx_card_port_boot_aborted(void);
@@ -17,6 +18,11 @@ static _Atomic uint32_t media_epoch_early;
 static _Atomic uint32_t card_io_rejected_early;
 static _Atomic uint32_t media_first_error_early;
 static _Atomic uint32_t media_stop_early;
+
+/* Worker slots = boot-time plugin count + spares for hot loads. The owner /
+ * menu binding tables hold 32 entries, so slots never exceed 32 either. */
+enum { HOT_SPARE_SLOTS = 8u, HOT_MAX_SLOTS = 32u };
+static uint32_t hot_capacity;
 
 int fx_z63_port_can_start_workers(void) {
     return fx_card_port_can_start_workers() && fx_card_port_card_mounted();
@@ -180,6 +186,22 @@ static void start_workers(FxZ63PortState *state,const FxModuleInventory *invento
         const FxDiscoveredModule *entry=&inventory->entries[i];
         if(entry->entry_abi!=FX_MODULE_ENTRY_SERVICES)continue;
         uint32_t index=*started;
+        /* A feature switched off at boot keeps its catalog/menu row but does
+         * not start a worker or claim runtime memory. Its package mapping is
+         * recorded now so the background load works when it is enabled. */
+        int deferred=0;
+        if(atomic_load_explicit(&state->fenestra_booted,memory_order_acquire)) {
+            uint32_t feature=fx_z63_catalog_feature_for_file(entry->file);
+            if(feature) {
+                (void)fx_z63_worker_remember_feature_file(feature,entry->file);
+                if(!fx_z63_fenestra_gate_feature_enabled(state,feature))deferred=1;
+            }
+        }
+        if(deferred) {
+            record(state,index,entry->file,FX_Z63_PLUGIN_DEFERRED,FX_OK,0u,began,0);
+            ++*started;
+            continue;
+        }
         FxZ63PluginFail fail={0};
         FxResult r=fx_z63_worker_start(entry,index+1u,1u,&state->workers[index],&fail);
         /* How many workers already existed when this one was refused. */
@@ -202,8 +224,13 @@ static void start_workers(FxZ63PortState *state,const FxModuleInventory *invento
  * the worker's own finish() releases its service state, so nothing is freed
  * here and no lock is left held. */
 static FxResult wait_entries(FxZ63PortState *state,uint32_t started,uint64_t began) {
-    uint32_t entered=0u,done=0u,timed_out=0u,interrupted=0u;
-    for(uint32_t i=0u;i<started;++i)if(recorded(state,i))++done;
+    uint32_t entered=0u,done=0u,timed_out=0u,interrupted=0u,deferred=0u;
+    for(uint32_t i=0u;i<started;++i)if(recorded(state,i)) {
+        ++done;
+        if(state->plugin_results &&
+           atomic_load_explicit(&state->plugin_results[i].stage,memory_order_acquire)==FX_Z63_PLUGIN_DEFERRED)
+            ++deferred;
+    }
     for(uint32_t tick=0u;tick<ENTRY_WAIT_TICKS && done<started;++tick) {
         if(!fx_z63_port_can_start_workers()) {
             interrupted=1u;
@@ -234,13 +261,13 @@ static FxResult wait_entries(FxZ63PortState *state,uint32_t started,uint64_t beg
                fx_z63_worker_phase(state->workers[i]),began,0);
     }
     s_startup_diag.entered_count=entered;
-    s_startup_diag.failed_count=started>=entered?started-entered:0u;
+    s_startup_diag.failed_count=started>=entered+deferred?started-entered-deferred:0u;
     s_startup_diag.timed_out=timed_out;
     /* Keep already-entered healthy plugins running if only slow/late ones missed
      * the budget; tear down all only when boot was aborted or media removed. */
     if(interrupted && (fx_card_port_boot_aborted() || fx_z63_port_media_removed()))
         return FX_INTERRUPTED;
-    return entered?FX_OK:(interrupted?FX_INTERRUPTED:FX_IO);
+    return (entered||deferred)?FX_OK:(interrupted?FX_INTERRUPTED:FX_IO);
 }
 
 uint32_t fx_z63_plugin_result_count(const FxZ63PortState *state) {
@@ -278,9 +305,12 @@ static FxResult start_inventory(FxZ63PortState *state,FxModuleInventory *invento
         if(inventory->entries[i].entry_abi==FX_MODULE_ENTRY_SERVICES)++count;
     if(!count)return FX_EMPTY;
     if(count>FX_MODULE_OWNER_LIMIT)return FX_BUDGET;
-    uint32_t bytes=count*(uint32_t)sizeof(*state->workers);
+    /* Spare slots let plugins that arrive on the card later be hot-loaded. */
+    hot_capacity=count+HOT_SPARE_SLOTS;
+    if(hot_capacity>HOT_MAX_SLOTS)hot_capacity=HOT_MAX_SLOTS;
+    uint32_t bytes=hot_capacity*(uint32_t)sizeof(*state->workers);
     state->workers=fx_card_boot_allocate(0,bytes);
-    if(!state->workers)return FX_BUDGET;
+    if(!state->workers){hot_capacity=0u;return FX_BUDGET;}
     memset(state->workers,0,bytes);
     /* Best effort: isolation works without the record table. */
     state->plugin_results=fx_card_boot_allocate(0,count*(uint32_t)sizeof(*state->plugin_results));
@@ -315,6 +345,7 @@ static FxResult start_inventory(FxZ63PortState *state,FxModuleInventory *invento
     if(r!=FX_OK && !live) {
         fx_card_boot_release(0,state->workers);
         state->workers=0;
+        hot_capacity=0u;
         if(state->plugin_results)fx_card_boot_release(0,state->plugin_results);
         state->plugin_results=0;
     }
@@ -386,4 +417,358 @@ void fx_z63_startup_stop(FxZ63PortState *state) {
         }
         if(fx_card_boot_wait_ms(0,5u)!=FX_OK)return;
     }
+}
+
+/* ---- Hot plugin lifecycle ------------------------------------------------
+ *
+ * Menu rows and the USB DevTool only latch a request (fx_z63_hot_request);
+ * the settings worker does the card I/O and the worker hand-off in
+ * fx_z63_hot_tick, 33 ms apart, so the menu thread never waits or reads the
+ * card. One transition runs at a time: a load is "in flight" from the hand-off
+ * until the worker entered, faulted or the shared entry budget expired.
+ *
+ * Stop = fx_z63_worker_request_stop(). The worker's own finish() runs
+ * fx_service_stop -> fx_platform_stop, which detaches every hook, device and
+ * provider lease the plugin owns and restores each preimage: the same
+ * registry boot-time rollback uses, nothing is tracked a second time. The
+ * carrier task then parks the worker and the next tick releases its scope
+ * block and record (fx_z63_worker_reclaim). Nothing is released while any
+ * task, hook, callback or continuation can still reference it.
+ */
+#define HOT_IDLE UINT32_MAX
+static _Atomic uint32_t hot_reload_all;
+/* Bit per catalog feature (0..63): hot_want = load it, hot_restart = stop the
+ * running copy first. RELOAD_ALL restarts everything that is running. */
+static _Atomic uint64_t hot_want, hot_restart;
+/* Bit per feature whose card package passed fx_z63_catalog_verify in this
+ * request; the following load skips a second full package read. */
+static _Atomic uint64_t hot_verified;
+/* A feature switched off is stopped only after this grace period, so a
+ * plugin that polls the gate can finish its own restore (config write-back,
+ * RESTORE call) before its hooks are detached for it. The worker's idle poll
+ * is at most 100 ms, so one second gives about ten poll slices. */
+#define HOT_STOP_GRACE_MS 1000u
+static _Atomic uint64_t hot_stop_deadline[64u];
+static struct {
+    uint32_t slot;
+    _Atomic uint32_t active;
+    uint64_t began;
+} hot_flight;
+
+uint32_t fx_z63_hot_busy(const FxZ63PortState *state) {
+    if (!state || !atomic_load_explicit(&state->app_ready, memory_order_acquire) ||
+        !fx_card_port_card_mounted() || fx_z63_port_media_removed() ||
+        fx_card_port_boot_aborted() || !fx_z63_port_admits_modules())
+        return FX_Z63_HOT_ERR_NOT_READY;
+    if ((atomic_load_explicit(&state->settings, memory_order_acquire) & FX_Z63_SETTINGS_STOP) ||
+        atomic_load_explicit(&state->cleanup_claimed, memory_order_acquire) ||
+        atomic_load_explicit(&state->debug_lock, memory_order_acquire) ||
+        atomic_load_explicit(&state->catalog_lock, memory_order_acquire) ||
+        atomic_load_explicit(&state->fn3_cfg_lock, memory_order_acquire) ||
+        atomic_load_explicit(&state->raw_quality_lock, memory_order_acquire) ||
+        atomic_load_explicit(&state->video_lock, memory_order_acquire) ||
+        atomic_load_explicit(&state->color_lock, memory_order_acquire) ||
+        atomic_load_explicit(&state->assets_lock, memory_order_acquire) ||
+        atomic_load_explicit(&state->photo.lock, memory_order_acquire) ||
+        atomic_load_explicit(&state->photo_enhance.lock, memory_order_acquire) ||
+        atomic_load_explicit(&state->photo.routeb_buffer, memory_order_acquire) != 0u ||
+        state->precapture.used != 0u)
+        return FX_Z63_HOT_ERR_BUSY;
+    if (fx_z63_item51_record_busy() ||
+        atomic_load_explicit(&state->record.requested, memory_order_acquire) ||
+        atomic_load_explicit(&state->record.bound, memory_order_acquire) != 0u)
+        return FX_Z63_HOT_ERR_BUSY;
+    return FX_Z63_HOT_OK;
+}
+
+/* Read-only view for DIAG, the USB DevTool and the QEMU harness: the five
+ * counters plus live workers, parked-but-unreleased workers and the heap the
+ * parked ones still hold. Written fields are read with plain loads; every
+ * writer stores whole 32-bit words, so a reader sees an old or new value. */
+void fx_z63_hot_snapshot(const FxZ63PortState *state, FxZ63HotSnapshot *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!state) return;
+    out->loads = state->hot_loads;
+    out->stops = state->hot_stops;
+    out->reclaims = state->hot_reclaims;
+    out->failed = state->hot_failed;
+    out->last_rc = state->hot_last_rc;
+    out->heap_reserved = fx_z63_worker_heap_reserved();
+    uint32_t count = state->workers ? atomic_load_explicit(&state->worker_count, memory_order_acquire) : 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        FxZ63ModuleWorker *worker = state->workers[i];
+        if (!worker) continue;
+        ++out->workers;
+        if (fx_z63_worker_stopping(worker)) ++out->stopping;
+        if (fx_z63_worker_parked(worker)) ++out->parked;
+        if (fx_z63_worker_needs_reboot(worker)) ++out->needs_reboot;
+    }
+    out->flight = atomic_load_explicit(&hot_flight.active, memory_order_acquire) ? 1u : 0u;
+}
+
+static uint32_t hot_note(FxZ63PortState *state, uint32_t rc) {
+    state->hot_last_rc = rc;
+    if (rc != FX_Z63_HOT_OK) ++state->hot_failed;
+    return rc;
+}
+
+int fx_z63_hot_stop_feature(FxZ63PortState *state, uint32_t feature_id) {
+    if (!state || !feature_id || feature_id > 63u) return 0;
+    if (!fx_z63_worker_for_feature(feature_id)) return 0;
+    uint64_t now = fx_card_boot_clock_ms(0), at = now + HOT_STOP_GRACE_MS;
+    uint64_t existing = atomic_load_explicit(&hot_stop_deadline[feature_id], memory_order_acquire);
+    if (!existing) atomic_store_explicit(&hot_stop_deadline[feature_id], at, memory_order_release);
+    return 1;
+}
+
+uint32_t fx_z63_hot_request(FxZ63PortState *state, uint32_t op, uint32_t feature_id) {
+    uint32_t rc = fx_z63_hot_busy(state);
+    if (rc != FX_Z63_HOT_OK) return rc;
+    if (op == FX_Z63_HOT_OP_RELOAD_ALL) {
+        atomic_store_explicit(&hot_reload_all, 1u, memory_order_release);
+        return FX_Z63_HOT_OK;
+    }
+    if ((op != FX_Z63_HOT_OP_LOAD && op != FX_Z63_HOT_OP_RELOAD) || !feature_id || feature_id > 63u)
+        return FX_Z63_HOT_ERR_ARGUMENT;
+    if (!fx_z63_worker_feature_file(feature_id)) return FX_Z63_HOT_ERR_ARGUMENT;
+    if (atomic_load_explicit(&state->fenestra_booted, memory_order_acquire) &&
+        !fx_z63_fenestra_gate_feature_enabled(state, feature_id))
+        return FX_Z63_HOT_ERR_ARGUMENT;
+    if (op == FX_Z63_HOT_OP_RELOAD)
+        atomic_fetch_or_explicit(&hot_restart, UINT64_C(1) << feature_id, memory_order_acq_rel);
+    atomic_fetch_or_explicit(&hot_want, UINT64_C(1) << feature_id, memory_order_release);
+    return FX_Z63_HOT_OK;
+}
+
+void fx_z63_hot_latch_load(FxZ63PortState *state, uint32_t feature_id) {
+    if (!state || !feature_id || feature_id > 63u) return;
+    if (!fx_z63_worker_feature_file(feature_id)) return;
+    atomic_fetch_or_explicit(&hot_want, UINT64_C(1) << feature_id, memory_order_release);
+}
+
+/* Releases every parked worker. Returns how many were reclaimed. */
+static uint32_t hot_reclaim(FxZ63PortState *state) {
+    uint32_t count = atomic_load_explicit(&state->worker_count, memory_order_acquire), reclaimed = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        FxZ63ModuleWorker *worker = state->workers[i];
+        if (worker && fx_z63_worker_stopping(worker) && !fx_z63_worker_needs_reboot(worker))
+            reclaimed += (uint32_t)fx_z63_worker_reclaim(&state->workers[i]);
+    }
+    state->hot_reclaims += reclaimed;
+    return reclaimed;
+}
+
+/* RELOAD_ALL: packages to start again once their running copy parked. */
+enum { HOT_ALL_FILES = 32u, HOT_ENTRY_BUDGET_MS = ENTRY_WAIT_TICKS * ENTRY_WAIT_MS };
+static char hot_all_files[HOT_ALL_FILES][FX_MODULE_FILE_BYTES];
+static uint32_t hot_all_count;
+
+static int file_running(FxZ63PortState *state, const char *file) {
+    uint32_t count = atomic_load_explicit(&state->worker_count, memory_order_acquire);
+    for (uint32_t i = 0u; i < count; ++i) {
+        FxZ63ModuleWorker *worker = state->workers[i];
+        if (!worker) continue;
+        const char *name = fx_z63_worker_name(worker);
+        uint32_t k = 0u;
+        while (name[k] && name[k] == file[k]) ++k;
+        if (!name[k] && !file[k]) return 1;
+    }
+    return 0;
+}
+
+/* Verifies the package on the card, then hands it to a free worker slot. The
+ * catalog is collected fresh, so a replaced file is what gets loaded. */
+static uint32_t hot_load_file(FxZ63PortState *state, const char *file, int preverified) {
+    uint32_t bytes = 0u;
+    uint8_t digest[32];
+    if (!preverified) {
+        FxResult verified = fx_z63_catalog_verify(file, &bytes, digest);
+        if (verified != FX_OK) return hot_note(state, FX_Z63_HOT_ERR_START);
+    }
+    FxModuleInventory inventory = {0};
+    FxResult collected = fx_z63_catalog_collect(&inventory);
+    if (collected != FX_OK) return hot_note(state, FX_Z63_HOT_ERR_START);
+    uint32_t rc = FX_Z63_HOT_ERR_ARGUMENT;
+    for (uint32_t i = 0u; i < inventory.count && rc != FX_Z63_HOT_OK; ++i) {
+        const FxDiscoveredModule *entry = &inventory.entries[i];
+        const char *name = entry->file;
+        uint32_t k = 0u;
+        while (name[k] && name[k] == file[k]) ++k;
+        if (name[k] || file[k] || entry->entry_abi != FX_MODULE_ENTRY_SERVICES) continue;
+        for (uint32_t slot = 0u; slot < hot_capacity; ++slot) {
+            if (state->workers[slot]) continue;
+            FxZ63PluginFail fail = {0};
+            FxResult started = fx_z63_worker_start(entry, slot + 1u, 1u, &state->workers[slot], &fail);
+            if (started != FX_OK) {
+                rc = fail.kind == FX_Z63_PLUGIN_FAIL_BUDGET ? FX_Z63_HOT_ERR_MEMORY : FX_Z63_HOT_ERR_START;
+                break;
+            }
+            if (slot >= atomic_load_explicit(&state->worker_count, memory_order_acquire))
+                atomic_store_explicit(&state->worker_count, slot + 1u, memory_order_release);
+            hot_flight.slot = slot;
+            hot_flight.began = fx_card_boot_clock_ms(0);
+            atomic_store_explicit(&hot_flight.active, 1u, memory_order_release);
+            rc = FX_Z63_HOT_OK;
+            break;
+        }
+        if (rc != FX_Z63_HOT_OK && !atomic_load_explicit(&hot_flight.active, memory_order_acquire))
+            rc = FX_Z63_HOT_ERR_MEMORY; /* no free slot */
+    }
+    fx_modules_destroy(&inventory);
+    return hot_note(state, rc);
+}
+
+/* Waits for the in-flight load inside the shared entry budget. */
+static void hot_flight_tick(FxZ63PortState *state) {
+    if (!atomic_load_explicit(&hot_flight.active, memory_order_acquire)) return;
+    FxZ63ModuleWorker *worker = state->workers[hot_flight.slot];
+    uint32_t phase = fx_z63_worker_phase(worker);
+    uint64_t now = fx_card_boot_clock_ms(0);
+    int done = 0u;
+    if (phase == FX_Z63_WORKER_FAULT || phase == FX_Z63_WORKER_STOPPED) {
+        fx_z63_worker_request_stop(worker);
+        if (!fx_z63_worker_entered(worker)) (void)hot_note(state, FX_Z63_HOT_ERR_START);
+        done = 1u;
+    }
+    else if (fx_z63_worker_entered(worker)) {
+        ++state->hot_loads;
+        done = 1u;
+    } else if (now < hot_flight.began || now - hot_flight.began >= HOT_ENTRY_BUDGET_MS) {
+        fx_z63_worker_request_stop(worker);
+        hot_note(state, FX_Z63_HOT_ERR_START);
+        done = 1u;
+    }
+    if (done) atomic_store_explicit(&hot_flight.active, 0u, memory_order_release);
+}
+
+void fx_z63_hot_tick(FxZ63PortState *state) {
+    if (!state || !state->workers) return;
+    hot_reclaim(state);
+    hot_flight_tick(state);
+    /* One transition at a time; requests stay latched until the gates open. */
+    if (atomic_load_explicit(&hot_flight.active, memory_order_acquire) ||
+        fx_z63_hot_busy(state) != FX_Z63_HOT_OK)
+        return;
+    /* Grace expired: stop the feature's worker. The park and the release
+     * follow in later ticks. */
+    {
+        uint64_t now = fx_card_boot_clock_ms(0);
+        for (uint32_t feature = 1u; feature < 64u; ++feature) {
+            uint64_t at = atomic_load_explicit(&hot_stop_deadline[feature], memory_order_acquire);
+            if (!at || (int64_t)(now - at) < 0) continue;
+            atomic_store_explicit(&hot_stop_deadline[feature], 0u, memory_order_release);
+            /* Switched back on inside the grace period: keep the live copy. */
+            if (!atomic_load_explicit(&state->fenestra_booted, memory_order_acquire) ||
+                fx_z63_fenestra_gate_feature_enabled(state, feature)) continue;
+            if (fx_z63_worker_stop_feature(feature)) ++state->hot_stops;
+        }
+    }
+    /* RELOAD_ALL: verify every running package on the card before stopping
+     * any of them. A package that fails manifest/hash/version checks keeps
+     * its running copy; verified packages are remembered for reload. */
+    if (atomic_exchange_explicit(&hot_reload_all, 0u, memory_order_acq_rel)) {
+        hot_all_count = 0u;
+        uint32_t count = atomic_load_explicit(&state->worker_count, memory_order_acquire);
+        for (uint32_t i = 0u; i < count && hot_all_count < HOT_ALL_FILES; ++i) {
+            FxZ63ModuleWorker *worker = state->workers[i];
+            if (!worker || fx_z63_worker_stopping(worker)) continue;
+            const char *name = fx_z63_worker_name(worker);
+            uint32_t bytes = 0u;
+            uint8_t digest[32];
+            if (fx_z63_catalog_verify(name, &bytes, digest) != FX_OK) {
+                (void)hot_note(state, FX_Z63_HOT_ERR_START);
+                continue;
+            }
+            char *dst = hot_all_files[hot_all_count];
+            uint32_t k = 0u;
+            for (; k < FX_MODULE_FILE_BYTES - 1u && name[k]; ++k) dst[k] = name[k];
+            dst[k] = 0;
+            fx_z63_worker_request_stop(worker);
+            ++hot_all_count;
+            ++state->hot_stops;
+        }
+    }
+    /* Feature RELOAD: verify the replacement first; the running copy stays
+     * untouched when the new package does not verify. */
+    uint64_t restart = atomic_load_explicit(&hot_restart, memory_order_acquire);
+    while (restart) {
+        uint32_t feature = (uint32_t)__builtin_ctzll(restart);
+        restart &= restart - 1u;
+        atomic_fetch_and_explicit(&hot_restart, ~(UINT64_C(1) << feature), memory_order_acq_rel);
+        uint32_t bytes = 0u;
+        uint8_t digest[32];
+        if (fx_z63_catalog_verify(fx_z63_worker_feature_file(feature), &bytes, digest) != FX_OK) {
+            atomic_fetch_and_explicit(&hot_want, ~(UINT64_C(1) << feature), memory_order_acq_rel);
+            atomic_fetch_and_explicit(&hot_verified, ~(UINT64_C(1) << feature), memory_order_acq_rel);
+            (void)hot_note(state, FX_Z63_HOT_ERR_START);
+            continue;
+        }
+        atomic_fetch_or_explicit(&hot_verified, UINT64_C(1) << feature, memory_order_acq_rel);
+        /* Verified: stop the old copy now. The want bit stays set, so the
+         * load follows once the old copy parked and was released. */
+        if (fx_z63_worker_stop_feature(feature)) ++state->hot_stops;
+    }
+    /* Loads: every feature whose copy is neither running nor parked. */
+    uint64_t want = atomic_load_explicit(&hot_want, memory_order_acquire);
+    while (want) {
+        uint32_t feature = (uint32_t)__builtin_ctzll(want);
+        want &= want - 1u;
+        if (atomic_load_explicit(&state->fenestra_booted, memory_order_acquire) &&
+            !fx_z63_fenestra_gate_feature_enabled(state, feature)) {
+            atomic_fetch_and_explicit(&hot_want, ~(UINT64_C(1) << feature), memory_order_acq_rel);
+            atomic_fetch_and_explicit(&hot_verified, ~(UINT64_C(1) << feature), memory_order_acq_rel);
+            continue;
+        }
+        FxZ63ModuleWorker *running = fx_z63_worker_for_feature(feature);
+        if (running) {
+            if (fx_z63_worker_needs_reboot(running)) {
+                /* Never load a second copy beside hooks a faulted plugin may
+                 * still own; the feature stays unavailable until reboot. */
+                atomic_store_explicit(&hot_stop_deadline[feature], 0u, memory_order_release);
+                atomic_fetch_and_explicit(&hot_want, ~(UINT64_C(1) << feature), memory_order_acq_rel);
+                atomic_fetch_and_explicit(&hot_verified, ~(UINT64_C(1) << feature), memory_order_acq_rel);
+                continue;
+            }
+            /* Live copy: the arm was redundant, drop the latch. A stopping
+             * or parked copy keeps the latch so the reload follows reclaim. */
+            if (!fx_z63_worker_stopping(running) && !fx_z63_worker_parked(running)) {
+                atomic_store_explicit(&hot_stop_deadline[feature], 0u, memory_order_release);
+                atomic_fetch_and_explicit(&hot_want, ~(UINT64_C(1) << feature), memory_order_acq_rel);
+                atomic_fetch_and_explicit(&hot_verified, ~(UINT64_C(1) << feature), memory_order_acq_rel);
+            }
+            continue;
+        }
+        const char *file = fx_z63_worker_feature_file(feature);
+        if (file_running(state, file)) continue;
+        atomic_fetch_and_explicit(&hot_want, ~(UINT64_C(1) << feature), memory_order_acq_rel);
+        int preverified = (atomic_load_explicit(&hot_verified, memory_order_acquire) &
+                           (UINT64_C(1) << feature)) != 0u;
+        atomic_fetch_and_explicit(&hot_verified, ~(UINT64_C(1) << feature), memory_order_acq_rel);
+        if (hot_load_file(state, file, preverified) != FX_Z63_HOT_OK) continue;
+        if (atomic_load_explicit(&hot_flight.active, memory_order_acquire)) return;
+    }
+    /* RELOAD_ALL loads: one per tick once its old copy is gone. */
+    for (uint32_t i = 0u; i < hot_all_count; ++i) {
+        if (!hot_all_files[i][0] || file_running(state, hot_all_files[i])) continue;
+        uint32_t rc = hot_load_file(state, hot_all_files[i], 1);
+        hot_all_files[i][0] = 0;
+        if (rc != FX_Z63_HOT_OK) continue;
+        return;
+    }
+}
+
+uint32_t fx_z63_hot_probe_max_free(uint32_t limit) {
+    uint32_t lo = 0u, hi = limit;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo + 1u) / 2u;
+        void *probe = fx_card_boot_allocate(0, mid);
+        if (probe) {
+            fx_card_boot_release(0, probe);
+            lo = mid;
+        } else {
+            hi = mid - 1u;
+        }
+    }
+    return lo;
 }

@@ -201,8 +201,11 @@ class Z63FenestraGateTests(unittest.TestCase):
                           "static const uint16_t *ext_feature_help")
         helps = literals("static const uint16_t help[",
                          "void fx_z63_menu_text")
-        main_help = literals("static const uint16_t main_help[10u]",
-                             "uint32_t hid =")
+        main_help_match = re.search(
+            r'static const uint16_t main_help\[\d+u\]\[2u\]\[19u\] = \{(.*?)\n            \};',
+            menu, re.S)
+        main_help = re.findall(r'u"([^"]*)"', main_help_match.group(1)) \
+            if main_help_match else []
         self.assertTrue(labels and helps and main_help)
         self.assertTrue(all(len(text) < 16 for text in labels))
         self.assertTrue(all(len(text) < 32 for text in helps + main_help))

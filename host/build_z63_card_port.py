@@ -1384,6 +1384,7 @@ def build(firmware, core_dir, destination, *, prores_writer=None, h265_quality=N
     elf, pie, table = link_pie(
         out, 'port', (*port_objects, *iat_objects), 'fx_card_port_install',
         flags=(*link_flags, *worker_flags, '--undefined=fx_z63_gyro_debug_snapshot',
+               '--undefined=fx_z63_hot_probe_max_free',
                '--undefined=fx_core_import_hashes', '--undefined=fx_core_iat'),
         tail_rx='__fx_z63_exec_end = ALIGN(., 4096);', timeout=timeout)
     trampoline = table['fx_z63_user_return'][0]

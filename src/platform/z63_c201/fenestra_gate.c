@@ -252,6 +252,11 @@ static int host_feature_arm(void *ctx, const z63_extension_desc_t *desc)
         break;
     }
     port->fenestra_armed_mask |= feature_bit(desc->id_code);
+    /* Hot lifecycle: latch a load request; the settings worker checks the
+     * busy gates, drops it if the worker is already live, or loads after a
+     * stopping/faulted copy is gone. Latch only: the menu thread never waits
+     * or touches the card. */
+    fx_z63_hot_latch_load(port, desc->id_code);
     return Z63_GATE_OK;
 }
 
@@ -420,6 +425,9 @@ static int host_feature_rollback(void *ctx, const z63_extension_desc_t *desc)
         break;
     }
     port->fenestra_armed_mask &= ~feature_bit(desc->id_code);
+    /* Hot lifecycle: once the plugin had its grace period to restore its own
+     * state, the settings worker stops it and releases its memory. */
+    (void)fx_z63_hot_stop_feature(port, desc->id_code);
     return Z63_GATE_OK;
 }
 
@@ -789,6 +797,8 @@ int fx_z63_fenestra_gate_set_master(FxZ63PortState *port, int on)
 {
     if (!port || !atomic_load_explicit(&port->fenestra_booted, memory_order_acquire))
         return Z63_GATE_ERR_INVALID;
+    if (fx_z63_hot_busy(port) != FX_Z63_HOT_OK)
+        return Z63_GATE_ERR_STATE;
     if (fx_z63_item51_record_busy())
         return Z63_GATE_ERR_STATE;
     int rc = z63_fenestra_adapter_set_master(&port->fenestra_adapter, on);
@@ -813,6 +823,8 @@ int fx_z63_fenestra_gate_set_feature(FxZ63PortState *port, uint32_t id_code, int
 {
     if (!port || !atomic_load_explicit(&port->fenestra_booted, memory_order_acquire))
         return Z63_GATE_ERR_INVALID;
+    if (fx_z63_hot_busy(port) != FX_Z63_HOT_OK)
+        return Z63_GATE_ERR_STATE;
     if (id_code == Z63_FEATURE_NRAW_OPENGATE && fx_z63_item51_record_busy())
         return Z63_GATE_ERR_STATE;
     if (id_code == Z63_FEATURE_R3D_NE && !on &&
@@ -843,6 +855,8 @@ int fx_z63_fenestra_gate_restore_factory(FxZ63PortState *port)
 {
     if (!port || !atomic_load_explicit(&port->fenestra_booted, memory_order_acquire))
         return Z63_GATE_ERR_INVALID;
+    if (fx_z63_hot_busy(port) != FX_Z63_HOT_OK)
+        return Z63_GATE_ERR_STATE;
     if (fx_z63_item51_record_busy())
         return Z63_GATE_ERR_STATE;
     int rc = z63_fenestra_adapter_restore_factory(&port->fenestra_adapter);
